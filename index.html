@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>pf</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      window.global = window;
+      window.process = { env: {} };
+      window.addEventListener('error', function(e) {
+        document.body.innerHTML += '<div style="color:red;font-size:24px;background:white;z-index:9999;position:absolute;top:0;left:0;">ERROR: ' + e.message + '<br>' + e.filename + ':' + e.lineno + '</div>';
+      });
+      window.addEventListener('unhandledrejection', function(e) {
+        document.body.innerHTML += '<div style="color:red;font-size:24px;background:white;z-index:9999;position:absolute;top:50px;left:0;">PROMISE ERROR: ' + (e.reason ? e.reason.message : e.reason) + '</div>';
+      });
+    </script>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

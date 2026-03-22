@@ -1,0 +1,46 @@
+{
+  "name": "pf",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "eslint .",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@emotion/react": "^11.14.0",
+    "@emotion/styled": "^11.14.1",
+    "@kandiforge/pptx-renderer": "^3.3.0",
+    "@mui/icons-material": "^7.3.9",
+    "@mui/material": "^7.3.9",
+    "@tailwindcss/vite": "^4.2.1",
+    "chart.js": "^4.5.1",
+    "framer-motion": "^12.37.0",
+    "jszip": "^3.10.1",
+    "lucide-react": "^0.577.0",
+    "mammoth": "^1.12.0",
+    "papaparse": "^5.5.3",
+    "pdfjs-dist": "^5.5.207",
+    "pptxjs": "^0.0.0",
+    "puppeteer": "^24.40.0",
+    "react": "^19.2.4",
+    "react-chartjs-2": "^5.3.1",
+    "react-dom": "^19.2.4",
+    "tailwindcss": "^4.2.1",
+    "vite-plugin-node-polyfills": "^0.25.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.4",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^6.0.0",
+    "eslint": "^9.39.4",
+    "eslint-plugin-react-hooks": "^7.0.1",
+    "eslint-plugin-react-refresh": "^0.5.2",
+    "globals": "^17.4.0",
+    "vite": "^8.0.0"
+  }
+}
