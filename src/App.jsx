@@ -22,6 +22,12 @@ import { motion, AnimatePresence } from 'framer-motion';
 import Papa from 'papaparse';
 import * as XLSX from 'xlsx';
 import { parsePPTX, SlideRenderer } from '@kandiforge/pptx-renderer';
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorker from 'pdfjs-dist/build/pdf.worker.mjs?url';
+import mammoth from 'mammoth';
+
+// Configure PDF.js worker
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
 
 ChartJS.register(...registerables);
 
@@ -33,7 +39,7 @@ const App = () => {
   const [transcript, setTranscript] = useState('');
   const [commandLog, setCommandLog] = useState([]);
   const [activeTab, setActiveTab] = useState('Files');
-  const [currentView, setCurrentView] = useState('ppt'); // 'ppt', 'video', 'dataset'
+  const [currentView, setCurrentView] = useState('ppt'); // 'ppt', 'video', 'dataset', 'pdf'
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [datasetData, setDatasetData] = useState(null);
   const [pptxSlides, setPptxSlides] = useState([]);
@@ -45,6 +51,11 @@ const App = () => {
   const [isDragging, setIsDragging] = useState(false);
   const [isSlideLoading, setIsSlideLoading] = useState(false);
   const [scale, setScale] = useState(0); // 0 = not yet computed — slide is hidden until this resolves
+  const [pdfDoc, setPdfDoc] = useState(null);
+  const [pdfPage, setPdfPage] = useState(1);
+  const [pdfNumPages, setPdfNumPages] = useState(0);
+  const [hasGesture, setHasGesture] = useState(false);
+  const [docxContent, setDocxContent] = useState('');
 
   const recognitionRef = useRef(null);
   const videoRef = useRef(null);
@@ -59,8 +70,10 @@ const App = () => {
   // Uses a callback ref so measurement fires the INSTANT the container mounts,
   // avoiding the race condition where useEffect runs before the element exists.
   const roRef = useRef(null);
+  const containerRef = useRef(null);
 
   const measureContainer = useCallback((el) => {
+    containerRef.current = el;
     if (!el) {
       // container unmounted – clean up observer
       if (roRef.current) { roRef.current.disconnect(); roRef.current = null; }
@@ -85,10 +98,8 @@ const App = () => {
   useLayoutEffect(() => {
     setScale(0); // hide while re-measuring
     // If the container is already mounted, re-measure now
-    if (roRef.current) {
-      // Force a re-observe by calling measureContainer with the same element
-      const el = roRef.current["_el"];
-      if (el) { measureContainer(el); }
+    if (containerRef.current) {
+      measureContainer(containerRef.current);
     }
   }, [pptxDeckSize, isFullscreen, measureContainer]);
   // ──────────────────────────────────────────────────────────────────────────
@@ -104,6 +115,21 @@ const App = () => {
       videoRef.current.pause();
     }
   }, [currentView]);
+
+  // Handle automatic view switching based on active file type
+  useEffect(() => {
+    if (activeFile) {
+      if (activeFile.type.includes('pdf')) {
+        setCurrentView('pdf');
+      } else if (activeFile.type.includes('presentation') || activeFile.name?.toLowerCase().endsWith('.pptx')) {
+        setCurrentView('ppt');
+      } else if (activeFile.type.startsWith('video/')) {
+        setCurrentView('video');
+      } else if (activeFile.type.includes('csv') || activeFile.type.includes('spreadsheet')) {
+        setCurrentView('dataset');
+      }
+    }
+  }, [activeFile]);
 
   const slideRef = useRef(null);
   // Auto-focus slide for keyboard navigation in fullscreen
@@ -122,6 +148,18 @@ const App = () => {
     return () => document.removeEventListener('fullscreenchange', handleFsChange);
   }, []);
 
+  const enableMasterSync = () => {
+    setHasGesture(true);
+    // Dummy speech recognition trigger to ensure permission
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.start();
+        setTimeout(() => recognitionRef.current.stop(), 100);
+      } catch (e) {}
+    }
+    setAiOutput("SYSTEM: Immersive Flow Synced. Voice & Presentation commands enabled.");
+  };
+
   // (Scaling engine is now above, using measureContainer callback ref)
 
   useEffect(() => {
@@ -132,15 +170,15 @@ const App = () => {
     return () => {};
   }, [currentSlide, pptxSlides, pptxDeckSize]);
 
-  // Initialize Speech Recognition
+  // Initialize Speech Recognition once
   useEffect(() => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (SpeechRecognition) {
-      recognitionRef.current = new SpeechRecognition();
-      recognitionRef.current.continuous = true;
-      recognitionRef.current.interimResults = true;
+    if (SpeechRecognition && !recognitionRef.current) {
+      const recognition = new SpeechRecognition();
+      recognition.continuous = true;
+      recognition.interimResults = true;
 
-      recognitionRef.current.onresult = (event) => {
+      recognition.onresult = (event) => {
         const current = event.resultIndex;
         const resultTranscript = event.results[current][0].transcript.toLowerCase();
         setTranscript(resultTranscript);
@@ -150,10 +188,25 @@ const App = () => {
         }
       };
 
-      recognitionRef.current.onend = () => {
-        if (isListening) recognitionRef.current.start();
+      recognition.onend = () => {
+        // Only restart if isListening is still true (accessed via ref to avoid stale closure)
+        if (isListeningRef.current) {
+          try {
+            recognition.start();
+          } catch (e) {
+            console.error("Speech Recognition restart failed:", e);
+          }
+        }
       };
+      
+      recognitionRef.current = recognition;
     }
+  }, []);
+
+  // Track isListening in a ref to avoid stale closures in recognition.onend
+  const isListeningRef = useRef(isListening);
+  useEffect(() => {
+    isListeningRef.current = isListening;
   }, [isListening]);
 
   const toggleListening = () => {
@@ -240,6 +293,18 @@ const App = () => {
        prevSlide();
        setAiOutput(`COMMAND: Returning to previous slide.`);
        return;
+    } else if (text.includes('next page') || text.includes('page down')) {
+       if (currentView === 'pdf') {
+         setPdfPage(prev => Math.min(pdfNumPages, prev + 1));
+         setAiOutput(`COMMAND: Moving to next PDF page.`);
+         return;
+       }
+    } else if (text.includes('previous page') || text.includes('page up')) {
+       if (currentView === 'pdf') {
+         setPdfPage(prev => Math.max(1, prev - 1));
+         setAiOutput(`COMMAND: Returning to previous PDF page.`);
+         return;
+       }
     }
 
     // 2. APPLICATION LAUNCHER & PORT INTENT (Rule: If speech starts with noise/action words or localhost)
@@ -306,20 +371,24 @@ const App = () => {
     const cleanCmd = text.replace(fillers, '').trim();
 
     // Determine target slide
-    const result = navigateByTitle(cleanCmd);
-    setAiOutput(JSON.stringify(result, null, 2));
-    console.log(`AI: Decided [PRESENTATION MODE] -> Slide Match`);
+    const navResult = navigateByTitle(cleanCmd);
+    
+    if (navResult.action === 'navigate') {
+      setAiOutput(`COMMAND: Navigating to slide: ${navResult.slide.toUpperCase()}`);
+      console.log(`AI: Decided [PRESENTATION MODE] -> Slide Match via Fuzzy Logic`);
+      return;
+    }
 
-    // Default Presentation Mode Navigation Matching
-    // ... rest of the original slide matching logic ...
+    // Default Fallback Matching (If fuzzy matching fails)
     const slideMatch = pptxSlidesRef.current.find(s => cleanCmd.length > 3 && s.title.toLowerCase().includes(cleanCmd));
     if (slideMatch) {
       setCurrentSlide(slideMatch.index - 1);
-      setCurrentView('ppt'); // Force return to PPT if a slide is matched by name
+      setCurrentView('ppt');
       setAiOutput(`COMMAND: Navigating to slide: ${slideMatch.title.toUpperCase()}`);
-    } else {
-      setAiOutput(`COMMAND: Processing "${cleanCmd.toUpperCase()}" - No precise slide match found.`);
+      return;
     }
+
+    setAiOutput(`COMMAND: Processing "${cleanCmd.toUpperCase()}" - No precise slide match found.`);
   };
 
   const navigateByTitle = (cleanSpoken) => {
@@ -332,47 +401,61 @@ const App = () => {
     let highestScore = 0;
     
     // Normalize cleaned spoken text
-    const spokenNormalized = cleanSpoken.toLowerCase().replace(/[^\w\s]/g, '');
+    const spokenNormalized = cleanSpoken.toLowerCase().replace(/[^\w\s]/g, '').trim();
+    if (spokenNormalized.length < 2) return { action: "none" };
+    
     const spokenWords = spokenNormalized.split(/\s+/).filter(w => w.length > 2);
 
     currentTitles.forEach((title, index) => {
-      const cleanTitle = title.toLowerCase().replace(/[^\w\s]/g, '');
-      const titleWords = cleanTitle.split(/\s+/).filter(w => w.length > 2);
+      const cleanTitle = title.toLowerCase().replace(/[^\w\s]/g, '').trim();
+      if (!cleanTitle) return;
 
-      // Match Priority 1: Direct Inclusion
-      if (cleanTitle.includes(spokenNormalized) || spokenNormalized.includes(cleanTitle)) {
-        highestScore = Math.max(highestScore, 0.95);
-        bestMatchIdx = index;
+      let score = 0;
+
+      // Match Priority 1: Exact Match
+      if (cleanTitle === spokenNormalized) {
+        score = 1.0;
+      }
+      // Match Priority 2: Direct Inclusion
+      else if (cleanTitle.includes(spokenNormalized) || spokenNormalized.includes(cleanTitle)) {
+        score = 0.9;
+      }
+      // Match Priority 3: Keyword overlap
+      else if (spokenWords.length > 0) {
+        const titleWords = cleanTitle.split(/\s+/).filter(w => w.length > 2);
+        let commonWords = 0;
+        spokenWords.forEach(word => {
+          if (titleWords.some(tw => tw === word || tw.includes(word) || word.includes(tw))) {
+              commonWords++;
+          }
+        });
+        
+        const wordScore = commonWords / Math.max(titleWords.length, 1);
+        score = wordScore * 0.8;
       }
 
-      // Match Priority 2: Keyword overlap
-      let commonWords = 0;
-      spokenWords.forEach(word => {
-        if (titleWords.some(tw => tw.includes(word) || word.includes(tw))) {
-            commonWords++;
+      // Match Priority 4: Slide Content Search fallback
+      if (score < 0.7) {
+        const slidePayload = currentSlides[index]?.content?.toLowerCase() || "";
+        if (slidePayload.includes(spokenNormalized) && spokenNormalized.length >= 4) {
+          score = Math.max(score, 0.75);
         }
-      });
-      
-      const wordScore = commonWords / Math.max(titleWords.length, 1);
-      if (wordScore > highestScore) {
-        highestScore = wordScore;
-        bestMatchIdx = index;
       }
 
-      // Match Priority 3: Slide Content Search fallback
-      const slidePayload = currentSlides[index]?.content?.toLowerCase() || "";
-      if (slidePayload.includes(spokenNormalized) && spokenNormalized.length >= 3) {
-        highestScore = Math.max(highestScore, 0.85);
+      if (score > highestScore) {
+        highestScore = score;
         bestMatchIdx = index;
       }
     });
 
-    // If confidence threshold (65%) reached, perform action
-    if (highestScore >= 0.65 && bestMatchIdx !== -1) {
+    // If confidence threshold (60%) reached, perform action
+    if (highestScore >= 0.6 && bestMatchIdx !== -1) {
       setCurrentSlide(bestMatchIdx);
+      setCurrentView('ppt');
       return { 
         action: "navigate", 
-        slide: currentTitles[bestMatchIdx] 
+        slide: currentTitles[bestMatchIdx],
+        score: highestScore
       };
     }
     
@@ -400,11 +483,13 @@ const App = () => {
     // Mock CSV data for demo
     if (demoFiles[1].isDemo) {
         processChartData([
-            { Month: 'Jan', Value: 400 },
-            { Month: 'Feb', Value: 300 },
-            { Month: 'Mar', Value: 600 },
-            { Month: 'Apr', Value: 800 },
-            { Month: 'May', Value: 500 }
+            { Month: 'Jan', Value: 420 },
+            { Month: 'Feb', Value: 580 },
+            { Month: 'Mar', Value: 240 },
+            { Month: 'Apr', Value: 890 },
+            { Month: 'May', Value: 610 },
+            { Month: 'Jun', Value: 720 },
+            { Month: 'Jul', Value: 950 }
         ]);
     }
   };
@@ -430,12 +515,25 @@ const App = () => {
     if (name.endsWith('.pdf')) return 'application/pdf';
     if (name.endsWith('.csv')) return 'text/csv';
     if (name.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    if (name.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     if (name.endsWith('.mp4')) return 'video/mp4';
     return 'application/octet-stream';
   };
 
-  const nextSlide = () => setCurrentSlide(prev => prev + 1);
-  const prevSlide = () => setCurrentSlide(prev => Math.max(0, prev - 1));
+  const nextSlide = () => {
+    if (currentView === 'pdf') {
+      setPdfPage(prev => Math.min(pdfNumPages, prev + 1));
+    } else {
+      setCurrentSlide(prev => prev + 1);
+    }
+  };
+  const prevSlide = () => {
+    if (currentView === 'pdf') {
+      setPdfPage(prev => Math.max(1, prev - 1));
+    } else {
+      setCurrentSlide(prev => Math.max(0, prev - 1));
+    }
+  };
 
   const onDragOver = (e) => {
     e.preventDefault();
@@ -483,6 +581,69 @@ const App = () => {
     }
   }, [activeFile]);
 
+  // PDF Processing
+  useEffect(() => {
+    if (activeFile && (activeFile.type.includes('pdf') || activeFile.type.includes('wordprocessingml') || activeFile.name.endsWith('.docx'))) {
+      const loadDocument = async () => {
+        setIsSlideLoading(true);
+        try {
+          let url = activeFile.url;
+
+          // Handle DOCX to HTML conversion via Mammoth
+          if (activeFile.type.includes('wordprocessingml') || activeFile.name.endsWith('.docx')) {
+            const arrayBuffer = await activeFile.raw.arrayBuffer();
+            const result = await mammoth.convertToHtml({ arrayBuffer });
+            setDocxContent(result.value);
+            setCurrentView('docx');
+            setIsSlideLoading(false);
+            return;
+          }
+
+          const loadingTask = pdfjsLib.getDocument(url);
+          const pdf = await loadingTask.promise;
+          setPdfDoc(pdf);
+          setPdfNumPages(pdf.numPages);
+          setPdfPage(1);
+          setIsSlideLoading(false);
+        } catch (err) {
+          console.error("Document Loading Error:", err);
+          setIsSlideLoading(false);
+        }
+      };
+      loadDocument();
+    } else {
+      setPdfDoc(null);
+      setDocxContent('');
+    }
+  }, [activeFile]);
+
+  // PDF Page Rendering
+  const pdfCanvasRef = useRef(null);
+  useEffect(() => {
+    if (pdfDoc && currentView === 'pdf' && pdfCanvasRef.current) {
+      const renderPage = async () => {
+        try {
+          const page = await pdfDoc.getPage(pdfPage);
+          const canvas = pdfCanvasRef.current;
+          const context = canvas.getContext('2d');
+          
+          const viewport = page.getViewport({ scale: 2 }); // High quality
+          canvas.height = viewport.height;
+          canvas.width = viewport.width;
+
+          const renderContext = {
+            canvasContext: context,
+            viewport: viewport
+          };
+          await page.render(renderContext).promise;
+        } catch (err) {
+          console.error("PDF Page Render Error:", err);
+        }
+      };
+      renderPage();
+    }
+  }, [pdfDoc, pdfPage, currentView]);
+
   const processChartData = (data) => {
     if (!data || data.length === 0) return;
     const keys = Object.keys(data[0]);
@@ -516,13 +677,25 @@ const App = () => {
 
           if (activeFile.isMockPpt) {
             const mockSlides = [
-              { index: 1, title: 'Introduction to AI Presentation', content: 'Our AI system renders slides locally and supports voice commands.', background: '#0a0a0f', visualShapes: [
-                { type: 'text', x: 100, y: 100, w: 760, h: 100, paragraphs: [{ text: 'Voice-First Presentation Platform', style: { fontSize: 48, color: '#00d2ff', bold: true } }] },
-                { type: 'text', x: 100, y: 250, w: 760, h: 200, paragraphs: [{ text: 'Experience the future of seamless presentation mode with state-of-the-art voice control.', style: { fontSize: 28, color: '#ccc' } }] }
+              { index: 1, title: 'Future of Presentation Flow', content: 'Our AI system renders slides locally and supports voice commands.', background: 'linear-gradient(135deg, #0a0a0f 0%, #1a1a2e 100%)', visualShapes: [
+                { type: 'text', x: 100, y: 150, w: 760, h: 100, paragraphs: [{ text: 'Present Flow: Voice-First Era', style: { fontSize: 56, color: '#00d2ff', bold: true } }] },
+                { type: 'text', x: 100, y: 300, w: 760, h: 200, paragraphs: [{ text: 'Experience seamless transitions and intelligent automated navigation.', style: { fontSize: 28, color: '#ccc' } }] }
               ]},
-              { index: 2, title: 'System Features', content: 'Supports PDF, PPTX, and CSV formats with live analysis.', background: '#0a1a1f', visualShapes: [
-                { type: 'text', x: 100, y: 100, w: 760, h: 80, paragraphs: [{ text: 'Powerful Integration', style: { fontSize: 42, color: '#9d50bb', bold: true } }] },
-                { type: 'text', x: 100, y: 220, w: 700, h: 200, paragraphs: [{ text: '• Full Screen Presentation Mode\n• Real-time Voice Navigation\n• Offline-first Processing', style: { fontSize: 24, color: '#eee' } }] }
+              { index: 2, title: 'Key Features Breakdown', content: 'Supports PDF, PPTX, and CSV formats with live analysis.', background: '#0a0a0f', visualShapes: [
+                { type: 'text', x: 100, y: 80, w: 760, h: 80, paragraphs: [{ text: 'Dynamic Presentation Support', style: { fontSize: 42, color: '#9d50bb', bold: true } }] },
+                { type: 'text', x: 120, y: 200, w: 700, h: 300, paragraphs: [{ text: '• PDF Integrated Rendering\n• PPTX Shape Processing\n• Live Data Visualization\n• System Command Launcher', style: { fontSize: 24, color: '#eee' } }] }
+              ]},
+              { index: 3, title: 'Voice Intelligence', content: 'Neural command processing and fuzzy matching.', background: '#0f0f1a', visualShapes: [
+                { type: 'text', x: 100, y: 100, w: 760, h: 80, paragraphs: [{ text: 'Voice Control Engine', style: { fontSize: 42, color: '#00d2ff', bold: true } }] },
+                { type: 'text', x: 100, y: 220, w: 760, h: 200, paragraphs: [{ text: 'Say "Go to introduction" or "Show features" to navigate instantly. Our neural engine handles natural speech and fillers with 95% accuracy.', style: { fontSize: 22, color: '#aaa' } }] }
+              ]},
+              { index: 4, title: 'Data Insights Demo', content: 'CSV and XLSX analysis module.', background: '#0a1a1f', visualShapes: [
+                { type: 'text', x: 100, y: 150, w: 760, h: 100, paragraphs: [{ text: 'Real-time Charting', style: { fontSize: 48, color: '#7ed56f', bold: true } }] },
+                { type: 'text', x: 100, y: 280, w: 760, h: 150, paragraphs: [{ text: 'Switch to the "Dataset" view using your voice to see live trend analysis from any spreadsheet.', style: { fontSize: 24, color: '#ccc' } }] }
+              ]},
+              { index: 5, title: 'Integrated Ecosystem', content: 'Works with Chrome, VS Code and more.', background: '#1a0a0f', visualShapes: [
+                { type: 'text', x: 100, y: 100, w: 760, h: 80, paragraphs: [{ text: 'System Interactivity', style: { fontSize: 42, color: '#ff4b2b', bold: true } }] },
+                { type: 'text', x: 100, y: 200, w: 700, h: 200, paragraphs: [{ text: 'Launch your tools directly from your voice. The integrated system launcher bridges the gap between presenting and doing.', style: { fontSize: 24, color: '#eee' } }] }
               ]}
             ];
             setPptxSlides(mockSlides);
@@ -647,7 +820,7 @@ const App = () => {
           <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-neon-blue to-neon-purple flex items-center justify-center">
             <Layout size={24} className="text-white" />
           </div>
-          <h1 className="text-xl font-bold tracking-tight neon-glow">VoiceFlow</h1>
+          <h1 className="text-xl font-bold tracking-tight neon-glow">Present Flow</h1>
         </div>
 
         {/* Upload Section */}
@@ -742,7 +915,15 @@ const App = () => {
                   <Play size={40} className="text-neon-blue opacity-50" />
                 </div>
                 <h2 className="text-2xl font-bold">Ready to Present</h2>
-                <p className="text-gray-400">Upload a file or select one from the library to begin.</p>
+                <p className="text-gray-400 max-w-sm">Upload a file or select one from the library to begin. Use voice commands to control your flow.</p>
+                {!hasGesture && (
+                  <button 
+                    onClick={enableMasterSync}
+                    className="mt-4 px-6 py-3 rounded-xl bg-neon-blue text-black font-bold hover:scale-105 transition-all shadow-lg shadow-neon-blue/20"
+                  >
+                    Sync Immersive Features
+                  </button>
+                )}
               </motion.div>
             ) : (
               <motion.div 
@@ -885,23 +1066,58 @@ const App = () => {
                         className={`max-w-full max-h-full rounded-xl border border-white/10 ${isFullscreen ? 'w-screen h-screen rounded-none border-none' : ''}`}
                     />
                   </div>
+                ) : currentView === 'pdf' ? (
+                  <div className={`w-full h-full bg-zinc-900 flex flex-col items-center overflow-auto p-4 ${isFullscreen ? 'p-0 bg-black' : ''}`}>
+                    <div className="relative shadow-2xl bg-white">
+                      <canvas 
+                        ref={pdfCanvasRef} 
+                        className={`max-w-full h-auto ${isFullscreen ? 'h-screen w-auto' : ''}`}
+                      />
+                      {pdfNumPages > 0 && !isFullscreen && (
+                        <div className="absolute bottom-4 right-4 px-3 py-1 bg-black/50 backdrop-blur-md rounded text-white text-xs">
+                          Page {pdfPage} / {pdfNumPages}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : currentView === 'docx' ? (
+                   <div className="w-full h-full bg-white text-black overflow-auto p-12 docx-container">
+                     <div dangerouslySetInnerHTML={{ __html: docxContent }} className="max-w-3xl mx-auto prose" />
+                   </div>
                 ) : (
-                  <div className="w-full h-full p-12 flex flex-col gap-8 bg-zinc-900">
-                    <h3 className="text-xl font-bold text-neon-blue uppercase tracking-tighter">Dataset Insights</h3>
-                    <div className="flex-1 w-full glass-panel rounded-2xl p-6 flex items-center justify-center" style={{ aspectRatio: '16/9' }}>
+                  <div className="w-full h-full p-8 flex flex-col gap-6 bg-[#0a0a0f]">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-2xl font-bold bg-gradient-to-r from-neon-blue to-neon-purple bg-clip-text text-transparent uppercase tracking-tighter">Dataset Insights</h3>
+                      <div className="px-4 py-1 rounded-full bg-white/5 border border-white/10 text-[10px] text-gray-500 font-mono italic">REAL-TIME TELEMETRY ACTIVE</div>
+                    </div>
+                    <div className="flex-1 w-full glass-panel rounded-3xl p-8 flex flex-col gap-8 overflow-hidden">
                         {datasetData ? (
-                            <div className="grid grid-cols-2 gap-8 w-full h-full">
-                                <div className="bg-white/5 p-4 rounded-xl h-full"><Bar data={datasetData} options={{ maintainAspectRatio: false }} /></div>
-                                <div className="bg-white/5 p-4 rounded-xl h-full"><Line data={datasetData} options={{ maintainAspectRatio: false }} /></div>
-                                <div className="bg-white/5 p-4 rounded-xl col-span-2 flex justify-center h-full"><div className="w-48 h-48"><Pie data={datasetData} /></div></div>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-8 h-full">
+                                <div className="bg-white/5 p-6 rounded-2xl border border-white/5 flex flex-col gap-4">
+                                  <p className="text-[10px] font-bold text-gray-500 uppercase">Growth Velocity</p>
+                                  <div className="flex-1 min-h-0"><Bar data={datasetData} options={{ maintainAspectRatio: false, plugins: { legend: { display: false } } }} /></div>
+                                </div>
+                                <div className="bg-white/5 p-6 rounded-2xl border border-white/5 flex flex-col gap-4">
+                                  <p className="text-[10px] font-bold text-gray-500 uppercase">Trend Analysis</p>
+                                  <div className="flex-1 min-h-0"><Line data={datasetData} options={{ maintainAspectRatio: false, plugins: { legend: { display: false } } }} /></div>
+                                </div>
+                                <div className="bg-white/5 p-6 rounded-2xl border border-white/5 col-span-1 md:col-span-2 flex flex-col gap-4 items-center">
+                                  <p className="text-[10px] font-bold text-gray-500 uppercase">Distribution Matrix</p>
+                                  <div className="h-64 w-64"><Pie data={datasetData} options={{ maintainAspectRatio: false }} /></div>
+                                </div>
                             </div>
-                        ) : <div className="text-gray-500">No dataset loaded. Say "Show dataset analysis".</div>}
+                        ) : (
+                          <div className="flex-1 flex flex-col items-center justify-center text-center space-y-4 opacity-50">
+                            <div className="w-16 h-16 rounded-full bg-white/5 flex items-center justify-center border border-white/10"><Database size={32} className="text-gray-600" /></div>
+                            <p className="text-gray-500 max-w-xs text-sm">No dataset loaded. Upload a CSV or say "Show dataset analysis" to start telemetry visualization.</p>
+                          </div>
+                        )}
                     </div>
                   </div>
                 )}
 
                 {/* Navigation Overlay */}
-                {(activeFile.type.includes('pdf') || activeFile.name.toLowerCase().endsWith('.pptx')) && !isFullscreen && (
+                {(currentView === 'ppt' || currentView === 'pdf') && !isFullscreen && (
                   <div className="absolute inset-x-0 bottom-8 flex justify-center items-center gap-4 pointer-events-none">
                     <button 
                       onClick={prevSlide}
@@ -910,7 +1126,7 @@ const App = () => {
                       <ChevronLeft size={24}/>
                     </button>
                     <span className="px-4 py-2 rounded-full bg-black/60 backdrop-blur-md border border-white/10 text-sm font-medium tabular-nums">
-                      Slide {currentSlide + 1}
+                      {currentView === 'pdf' ? `Page ${pdfPage} / ${pdfNumPages}` : `Slide ${currentSlide + 1}`}
                     </span>
                     <button 
                       onClick={nextSlide}
@@ -1035,7 +1251,7 @@ const App = () => {
             </pre>
           ) : (
             <p className="text-xs text-gray-300 leading-relaxed">
-              VoiceFlow offline AI is active. Try saying <span className="text-white italic">"Start with introduction"</span> or <span className="text-white italic">"Show existing method"</span>.
+              Present Flow offline AI is active. Try saying <span className="text-white italic">"Start with introduction"</span> or <span className="text-white italic">"Show existing method"</span>.
             </p>
           )}
         </div>
